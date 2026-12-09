@@ -2,10 +2,13 @@
 import os
 import json
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+
 import pytest
 import requests
 
-BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', 'https://sentra-intel.preview.emergentagent.com').rstrip('/')
+BASE_URL = os.environ.get("REACT_APP_BACKEND_URL", "http://127.0.0.1:8001").rstrip("/")
 API = f"{BASE_URL}/api"
 
 
@@ -49,7 +52,11 @@ def _run_scan(s, env_id):
     r = s.post(f"{API}/scans", json={"environment_id": env_id, "authorized": True}, timeout=15)
     assert r.status_code == 200
     scan_id = r.json()["scan_id"]
-    # Stream SSE
+    events, elapsed = _read_scan_stream(s, scan_id)
+    return scan_id, events, elapsed
+
+
+def _read_scan_stream(s, scan_id):
     events = []
     t0 = time.time()
     with s.get(f"{API}/scans/{scan_id}/stream", stream=True, timeout=30) as resp:
@@ -61,7 +68,84 @@ def _run_scan(s, env_id):
                 if events[-1].get("type") == "complete":
                     break
     elapsed = time.time() - t0
-    return scan_id, events, elapsed
+    return events, elapsed
+
+
+@pytest.fixture
+def live_endpoint():
+    paths = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            if self.path == "/start/":
+                self.send_response(302)
+                self.send_header("Location", "/app/?next=/")
+                # A scanner reading the body would fail on this truncated response.
+                self.send_header("Content-Length", "1000000")
+            elif self.path == "/app/?next=/":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Set-Cookie", "session=contains-secure-httponly-samesite")
+                self.send_header("Set-Cookie", "prefs=1; Secure; HttpOnly; SameSite=Lax")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Credentials", "true")
+            elif self.path == "/offsite/":
+                self.send_response(302)
+                self.send_header("Location", "https://example.invalid/elsewhere")
+            else:
+                self.send_response(403)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", paths
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_live_read_only_scan(s, live_endpoint):
+    origin, paths = live_endpoint
+    start = s.post(f"{API}/scans", json={"target": f"{origin}/start/", "authorized": True}, timeout=15)
+    start.raise_for_status()
+    scan_id = start.json()["scan_id"]
+    events, _ = _read_scan_stream(s, scan_id)
+    result = s.get(f"{API}/scans/{scan_id}/results", timeout=15).json()
+    assert events[-1]["type"] == "complete"
+    assert paths == ["/start/", "/app/?next=/"]
+    assert result["synthetic"] is False
+    assert result["environment"]["observed"]["status_code"] == 200
+    assert result["environment"]["observed"]["final_url"] == f"{origin}/app/?next=/"
+    assert result["score"]["overall"] == events[-1]["score"]
+    findings = {finding["id"]: finding for finding in result["findings"]}
+    assert "LIVE-CSP" in findings
+    for flag in ["SECURE", "HTTPONLY", "SAMESITE"]:
+        evidence = findings[f"LIVE-COOKIE-{flag}"]["evidence"]
+        assert evidence.endswith(": session")
+    assert findings["LIVE-CORS"]["severity"] == "info"
+
+
+@pytest.mark.parametrize(("path", "status", "diagnostic"), [
+    ("/offsite/", 302, "redirects outside the allowed origin"),
+    ("/forbidden/", 403, "HTTP 403"),
+])
+def test_live_incomplete_assessment(s, live_endpoint, path, status, diagnostic):
+    origin, paths = live_endpoint
+    start = s.post(f"{API}/scans", json={"target": f"{origin}{path}", "authorized": True}, timeout=15)
+    start.raise_for_status()
+    scan_id = start.json()["scan_id"]
+    completed = s.post(f"{API}/scans/{scan_id}/complete", timeout=15)
+    completed.raise_for_status()
+    result = s.get(f"{API}/scans/{scan_id}/results", timeout=15).json()
+    assert paths == [path]
+    assert result["status"] == "complete"
+    assert result["score"] is None
+    assert result["environment"]["observed"]["status_code"] == status
+    assert diagnostic in result["environment"]["observed"]["error"]
+    assert s.post(f"{API}/scans/{scan_id}/ai-analysis", timeout=15).status_code == 409
 
 
 @pytest.fixture(scope="module")

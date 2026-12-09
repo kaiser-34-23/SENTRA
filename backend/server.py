@@ -25,8 +25,8 @@ from incident import DEMO_INCIDENT  # noqa: E402
 import ai_analyst  # noqa: E402
 from real_scanner import ALLOWED_TARGET_TYPES, normalize_target, scan_target, validate_active_policy  # noqa: E402
 
-client = AsyncIOMotorClient(os.environ['MONGO_URL'])
-db = client[os.environ['DB_NAME']]
+client = AsyncIOMotorClient(os.environ.get("MONGO_URL", "mongodb://127.0.0.1:27017"))
+db = client[os.environ.get("DB_NAME", "sentra")]
 logger = logging.getLogger("sentra")
 logging.basicConfig(level=logging.INFO)
 
@@ -217,6 +217,19 @@ def environment_for_run(run: ScanRun):
     return run.environment or get_environment(run.environment_id or "")
 
 
+async def assess_run(run, env):
+    if not run.target:
+        return env, *run_engine(env)
+    live = await scan_target(
+        run.target, run.target_type, run.scope,
+        assessment_mode=run.assessment_mode, active_methods=run.active_methods,
+        active_paths=run.active_paths, active_confirmed=run.active_confirmed,
+    )
+    env = {**live.environment, "profile": run.profile, "goals": run.goals}
+    findings, edges, paths, score, graph = run_engine({**env, "findings": live.findings})
+    return env, findings, edges, paths, None if live.observation["error"] else score, graph
+
+
 async def persist_results(scan_id, env, findings, paths, score, graph, log):
     await db.findings.delete_many({"scan_id": scan_id})
     await db.attack_paths.delete_many({"scan_id": scan_id})
@@ -228,11 +241,16 @@ async def persist_results(scan_id, env, findings, paths, score, graph, log):
 
 
 def build_stages(env, findings, edges, paths, score, live=False):
+    if score is None:
+        return [
+            ("init", "TARGET", "info", f"Checked {env['target']}", 0),
+            ("endpoints", "HTTP", "warn", env["observed"]["error"], 0),
+            ("done", "COMPLETE", "warn", "Assessment incomplete · diagnostic available", 0),
+        ]
     counts = score["severity_counts"]
     tls = [f for f in findings if f["category"] == "transport"]
     auth = [f for f in findings if f["category"] == "auth"]
     web = [f for f in findings if f["category"] == "web"]
-    public_assets = [a for a in env["assets"] if a["exposure"] == "public"]
     transport_detail = "headers and redirect policy" if live else "protocol floor & cipher suites"
     exposure_count = sum(1 for f in findings if f["category"] == "exposure")
     auth_level = "crit" if any(f["severity"] == "critical" for f in auth) else "warn" if auth else "ok"
@@ -241,12 +259,12 @@ def build_stages(env, findings, edges, paths, score, live=False):
     run_mode = "BOUNDED ACTIVE" if assessment_mode == "active" else "AUTHORIZED READ-ONLY" if live else "SYNTHETIC COMPATIBILITY"
     return [
         ("init", "INIT", "info", f"SENTRA engine v1.0 · target={env.get('target', env['id'])} · mode={run_mode}", 0.35),
-        ("init", "TARGET", "info", f"Loaded target: {len(env['assets'])} asset(s), {len(public_assets)} internet-facing · {env['infra']}", 0.45),
-        ("tls", "TLS", "info", f"{'Inspecting observed transport response' if live else 'Negotiating TLS'} on {len(public_assets)} public endpoint(s) · {transport_detail}", 0.55),
+        ("init", "TARGET", "info", f"Loaded target: {len(env['assets'])} asset(s) · {env['infra']}", 0.45),
+        ("tls", "TLS", "info", f"{'Inspecting observed transport response' if live else 'Negotiating TLS'} · {transport_detail}", 0.55),
         ("tls", "TLS", "warn" if tls else "ok", f"{len(tls)} transport weakness(es) recorded" if tls else "Transport layer clean", 0.4),
-        ("headers", "HEADERS", "info", "Inspecting observed security headers: CSP, HSTS, X-Frame-Options, cookie flags", 0.5),
+        ("headers", "HEADERS", "info", "Inspecting observed security headers and cookie flags", 0.5),
         ("headers", "HEADERS", "warn" if web else "ok", f"{len(web)} web-layer weakness(es) · " + ", ".join(f["id"] for f in web), 0.4),
-        ("endpoints", "ENUM", "info", f"Checking supplied target and configured scope · {env['endpoint_count']} endpoint(s) observed across {len(env['assets'])} asset(s)", 0.55),
+        ("endpoints", "HTTP" if live else "ENUM", "info", f"{env['endpoint_count']} endpoint(s) observed across {len(env['assets'])} asset(s)", 0.55),
         ("endpoints", "ENUM", "warn" if exposure_count else "ok", f"{exposure_count} exposure finding(s) on public surfaces" if exposure_count else "No exposure finding observed", 0.4),
         ("auth", "AUTH", "info", "Reviewing authentication-related response controls (read-only; no credentials submitted)", 0.55),
         ("auth", "AUTH", auth_level, auth_message, 0.45),
@@ -270,23 +288,8 @@ async def stream_scan(scan_id: str):
         raise HTTPException(404, "Target not found")
 
     async def gen():
-        current_env = env
-        if run.target:
-            live = await scan_target(
-                run.target, run.target_type, run.scope,
-                assessment_mode=run.assessment_mode, active_methods=run.active_methods,
-                active_paths=run.active_paths, active_confirmed=run.active_confirmed,
-            )
-            current_env = live.environment
-            current_env["profile"] = run.profile
-            current_env["goals"] = run.goals
-            findings = annotate_findings(live.findings)
-            edges = build_edges(findings, current_env["assets"])
-            paths = build_attack_paths(findings, edges)
-            score = compute_score(findings, paths)
-            graph = build_graph(current_env, findings, edges, paths)
-        else:
-            findings, edges, paths, score, graph = run_engine(current_env)
+        yield ": SENTRA scan connected\n\n"
+        current_env, findings, edges, paths, score, graph = await assess_run(run, env)
         await db.scan_runs.update_one({"scan_id": scan_id}, {"$set": {"status": "running"}})
         stages = build_stages(current_env, findings, edges, paths, score, live=bool(run.target))
         total = len(stages)
@@ -298,7 +301,7 @@ async def stream_scan(scan_id: str):
             log.append(entry)
             yield f"data: {json.dumps(entry)}\n\n"
         await persist_results(scan_id, current_env, findings, paths, score, graph, log)
-        yield f"data: {json.dumps({'type': 'complete', 'scan_id': scan_id, 'score': score['overall']})}\n\n"
+        yield f"data: {json.dumps({'type': 'complete', 'scan_id': scan_id, 'score': score['overall'] if score else None})}\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"})
 
@@ -309,23 +312,7 @@ async def complete_scan_sync(scan_id: str):
     run = ScanRun.from_mongo(await db.scan_runs.find_one({"scan_id": scan_id}))
     if not run:
         raise HTTPException(404, "Scan not found")
-    env = environment_for_run(run)
-    if run.target:
-        live = await scan_target(
-            run.target, run.target_type, run.scope,
-            assessment_mode=run.assessment_mode, active_methods=run.active_methods,
-            active_paths=run.active_paths, active_confirmed=run.active_confirmed,
-        )
-        env = live.environment
-        env["profile"] = run.profile
-        env["goals"] = run.goals
-        findings = annotate_findings(live.findings)
-        edges = build_edges(findings, env["assets"])
-        paths = build_attack_paths(findings, edges)
-        score = compute_score(findings, paths)
-        graph = build_graph(env, findings, edges, paths)
-    else:
-        findings, edges, paths, score, graph = run_engine(env)
+    env, findings, _, paths, score, graph = await assess_run(run, environment_for_run(run))
     await persist_results(scan_id, env, findings, paths, score, graph, [])
     return {"scan_id": scan_id, "status": "complete"}
 
@@ -349,7 +336,7 @@ async def get_results(scan_id: str):
         "assessment_mode": run.assessment_mode,
         "synthetic": bool(env.get("synthetic", "target" not in env)),
         "environment": {**public_env(env), "finding_count": len(findings)},
-        "score": run.score,
+        "score": None if env.get("observed", {}).get("error") else run.score,
         "findings": findings,
         "attack_paths": paths,
         "graph": run.graph,
@@ -373,6 +360,8 @@ async def simulate_remediation(scan_id: str, req: RemediationSimulationRequest):
     if not run or run.status != "complete":
         raise HTTPException(404, "Scan results not available")
     env = environment_for_run(run)
+    if env.get("observed", {}).get("error"):
+        raise HTTPException(409, "Remediation simulation requires a successful assessment")
     all_findings = annotate_findings([ScanFinding.from_mongo(d).data for d in await db.findings.find({"scan_id": scan_id}).to_list(200)])
     original_paths = sorted(
         [AttackPath.from_mongo(d).data for d in await db.attack_paths.find({"scan_id": scan_id}).to_list(50)],
@@ -406,6 +395,8 @@ async def ai_analysis(scan_id: str):
     if not run or run.status != "complete":
         raise HTTPException(404, "Scan results not available")
     env = environment_for_run(run)
+    if env.get("observed", {}).get("error"):
+        raise HTTPException(409, "AI analysis requires a successful assessment")
     findings = annotate_findings([ScanFinding.from_mongo(d).data for d in await db.findings.find({"scan_id": scan_id}).to_list(200)])
     paths = sorted([AttackPath.from_mongo(d).data for d in await db.attack_paths.find({"scan_id": scan_id}).to_list(50)], key=lambda p: p["rank"])
     ai_input = ai_analyst.build_ai_input(env, findings, paths, run.score)
