@@ -43,6 +43,7 @@ export default function ResultsPage() {
           return;
         }
         setData(d);
+        if (d.environment.observed?.error) return;
         if (d.ai_analysis) setAi({ analysis: d.ai_analysis, loading: false, error: null });
         else runAi();
       })
@@ -98,7 +99,29 @@ export default function ResultsPage() {
   }
 
   const env = data.environment;
+  const observed = env.observed;
   const displayed = view || data;
+
+  if (observed?.error) {
+    return (
+      <div className="min-h-screen">
+        <TopBar environment={env} status="results" />
+        <main data-testid="results-dashboard" className="mx-auto max-w-5xl space-y-4 px-4 pb-24 pt-8 md:px-8">
+          <h1 className="font-mono text-3xl font-bold text-white">Assessment incomplete</h1>
+          <p data-testid="results-target" className="break-all font-mono text-xs text-cyan">{env.target}</p>
+          <div data-testid="results-assessment-error" className="panel space-y-3 p-5 text-sm text-slate-300" role="status">
+            <p>{observed.error}</p>
+            {observed.status_code != null && (
+              <p className="break-all font-mono text-xs">HTTP {observed.status_code} · {observed.final_url}</p>
+            )}
+          </div>
+          <button type="button" data-testid="results-new-scan" onClick={() => navigate("/")} className="rounded-md border border-white/10 px-4 py-2 font-mono text-[11px] uppercase tracking-wider text-slate-300 hover:border-white/30 hover:text-white">
+            New scan
+          </button>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen">
@@ -117,6 +140,11 @@ export default function ResultsPage() {
                   : "No validated attack path was observed."}
             </h1>
             {env.target && <p data-testid="results-target" className="mt-2 break-all font-mono text-xs text-cyan">{env.target}</p>}
+            {observed?.status_code != null && (
+              <p data-testid="results-http-response" className="mt-2 break-all font-mono text-xs text-slate-400">
+                HTTP {observed.status_code} · {observed.final_url}
+              </p>
+            )}
           </div>
           <div className="flex gap-2">
             <button type="button" data-testid="results-test-remediation" onClick={() => simulatorRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })} className="rounded-md border border-cyan/40 px-4 py-2 font-mono text-[11px] uppercase tracking-wider text-cyan hover:bg-cyan/10">

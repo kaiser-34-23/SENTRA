@@ -7,8 +7,8 @@ Read-only checks are the default. Bounded active canaries are available only for
 ## Features
 
 - Live URL, hostname, and IP target input with authorization confirmation, URL normalization, and request timeouts
-- A bounded read-only scan that inspects one response without downloading its body or crawling the target
-- Checks for HTTPS/HSTS, CSP, MIME sniffing protection, unsafe credentialed CORS, technology banners, and `Secure`, `HttpOnly`, and `SameSite` cookie flags
+- A bounded read-only scan that inspects response headers and records the HTTP status and final URL
+- Checks for HTTPS/HSTS, CSP on HTML responses, MIME sniffing protection, incompatible wildcard CORS settings, technology banners, and `Secure`, `HttpOnly`, and `SameSite` cookie flags
 - Deterministic correlation rules, ranked attack paths, a 0–100 security score, severity counts, and category scores
 - Interactive attack graph with path filtering and node details for evidence, confidence, attacker role, impact, and recommended action
 - MITRE ATT&CK annotations on findings and attack paths
@@ -20,17 +20,17 @@ Read-only checks are the default. Bounded active canaries are available only for
 
 ## How scanning works
 
-For a normal assessment, SENTRA makes one bounded `GET` request to the supplied HTTP(S) URL and evaluates response metadata. It does not crawl, guess credentials, submit exploits, or consume the response body. The deterministic engine then applies the rules in `backend/engine/rules.json`, calculates the score, builds the graph, and persists the result.
+For a normal assessment, SENTRA sends a `GET` to the supplied HTTP(S) endpoint and inspects the response headers without reading the body. It preserves the supplied path and query. The scanner follows up to three same-origin redirects and permits an HTTP-to-HTTPS upgrade on the same hostname over standard ports. If a site redirects to a different origin, enter the canonical URL directly once it is in scope.
 
-Target type, profile, scope, and analysis goals are stored with the assessment. The current live scanner evaluates the single supplied HTTP(S) URL; it is not a network port scanner or cloud-account scanner.
+Bare hostnames use HTTPS by default. For HTTP-only services, enter the full `http://` URL. Read-only assessments require a successful HTTP response to produce a score. Connection failures, blocked redirects, and unsuccessful HTTP responses produce a diagnostic instead. Target type, profile, scope, and analysis goals are stored as assessment metadata for the supplied endpoint.
 
 ## Run locally
 
 ### Prerequisites
 
 - Python 3.10+
-- Node.js and npm (or Yarn 1)
-- MongoDB
+- Node.js 20 or later and npm
+- A running MongoDB instance
 
 ### Backend
 
@@ -41,10 +41,19 @@ cd backend
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-MONGO_URL=mongodb://127.0.0.1:27017 DB_NAME=sentra CORS_ORIGINS='*' uvicorn server:app --reload --port 8001
+python -m uvicorn server:app --reload --port 8001
 ```
 
-`EMERGENT_LLM_KEY` is optional. Without the AI integration, SENTRA uses its evidence-based deterministic narrator and the assessment engine remains fully functional.
+On Windows PowerShell, run these commands from the repository root.
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn server:app --reload --port 8001
+```
+
+The API defaults to `mongodb://127.0.0.1:27017` and the `sentra` database. Set `MONGO_URL` and `DB_NAME` in the API environment or in `backend/.env` to use a different instance. SENTRA uses its deterministic narrator by default. The optional Emergent AI integration requires the separately installed Emergent SDK and `EMERGENT_LLM_KEY`.
 
 ### Frontend
 
@@ -52,7 +61,7 @@ In another terminal, install and start the React app:
 
 ```bash
 cd frontend
-npm install
+npm install --legacy-peer-deps
 npm start
 ```
 
@@ -76,10 +85,10 @@ Run the deterministic engine tests from the repository root:
 pytest backend/tests/test_engine.py
 ```
 
-The API integration suite uses `REACT_APP_BACKEND_URL` when set and otherwise targets the configured hosted preview:
+The API integration suite uses the local API at `http://127.0.0.1:8001` by default. Run it with the API and MongoDB running on the same machine as the tests so the API can reach the test suite's temporary HTTP endpoint.
 
 ```bash
-REACT_APP_BACKEND_URL=http://127.0.0.1:8001 pytest backend/tests/test_api.py
+pytest backend/tests/test_api.py
 ```
 
 ## Responsible use

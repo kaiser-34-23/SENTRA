@@ -33,11 +33,14 @@ export default function ScanPage() {
   const [lines, setLines] = useState([]);
   const [progress, setProgress] = useState(0);
   const [stage, setStage] = useState("init");
-  const [done, setDone] = useState(false);
+  const [result, setResult] = useState(null);
+  const [interrupted, setInterrupted] = useState(false);
   const bottomRef = useRef(null);
+  const done = result !== null;
 
   useEffect(() => {
     const es = new EventSource(streamUrl(scanId));
+    let navigationTimer;
     es.onmessage = (ev) => {
       const data = JSON.parse(ev.data);
       if (data.type === "log") {
@@ -45,13 +48,19 @@ export default function ScanPage() {
         setProgress(data.progress);
         setStage(data.stage);
       } else if (data.type === "complete") {
-        setDone(true);
+        setResult(data.score === null ? "incomplete" : "complete");
         es.close();
-        setTimeout(() => navigate(`/results/${scanId}`), 900);
+        navigationTimer = setTimeout(() => navigate(`/results/${scanId}`), 900);
       }
     };
-    es.onerror = () => es.close();
-    return () => es.close();
+    es.onerror = () => {
+      es.close();
+      setInterrupted(true);
+    };
+    return () => {
+      es.close();
+      clearTimeout(navigationTimer);
+    };
   }, [scanId, navigate]);
 
   useEffect(() => {
@@ -63,11 +72,11 @@ export default function ScanPage() {
 
   return (
     <div className="min-h-screen">
-      <TopBar status={done ? "complete" : "scanning"} />
+      <TopBar status={done ? "complete" : interrupted ? undefined : "scanning"} />
       <main className="mx-auto max-w-5xl px-4 pt-12 md:px-8">
         <p className="eyebrow">Live scan · {activeMode ? "bounded active staging checks" : "authorized read-only checks"}</p>
         <h1 className="mt-3 font-mono text-3xl font-bold tracking-tight text-white sm:text-4xl">
-          {done ? "Scan complete." : "Scanning…"}
+          {result === "incomplete" ? "Assessment incomplete" : done ? "Scan complete." : interrupted ? "Scan interrupted" : "Scanning…"}
         </h1>
         <p data-testid="scan-target" className="mt-2 break-all font-mono text-xs text-cyan">{location.state?.target || "Target supplied by the assessor"}</p>
 
@@ -83,7 +92,7 @@ export default function ScanPage() {
                   state === "done" ? "border-cyan/40 text-cyan" : state === "active" ? "border-white/40 text-white" : "border-white/10 text-slate-600"
                 }`}
               >
-                {state === "done" ? <CheckCircle2 className="h-3 w-3" /> : state === "active" ? <Loader2 className="h-3 w-3 animate-spin" /> : <span className="h-3 w-3 rounded-full border border-current" />}
+                {state === "done" ? <CheckCircle2 className="h-3 w-3" /> : state === "active" && !interrupted ? <Loader2 className="h-3 w-3 animate-spin" /> : <span className="h-3 w-3 rounded-full border border-current" />}
                 {label}
               </div>
             );
@@ -107,7 +116,7 @@ export default function ScanPage() {
             {lines.map((l, i) => (
               <LogLine key={i} entry={l} />
             ))}
-            {!done && (
+            {!done && !interrupted && (
               <div className="flex gap-3 font-mono text-[12.5px] leading-6">
                 <span className="w-16 shrink-0" />
                 <span className="caret text-cyan">▍</span>
@@ -116,6 +125,14 @@ export default function ScanPage() {
             <div ref={bottomRef} />
           </div>
         </div>
+        {interrupted && (
+          <div className="mt-6 space-y-3" role="alert">
+            <p className="text-sm text-amber-300">The connection to the SENTRA API closed before the results arrived.</p>
+            <button type="button" onClick={() => navigate("/")} className="rounded-md border border-white/10 px-4 py-2 font-mono text-xs text-slate-300 hover:text-white">
+              Return to target setup
+            </button>
+          </div>
+        )}
         {done && (
           <button
             type="button"

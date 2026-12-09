@@ -21,6 +21,11 @@ function makeDevServerV5Compatible(devServerConfig) {
     ...compatibleConfig
   } = devServerConfig;
 
+  if (Array.isArray(compatibleConfig.allowedHosts)) {
+    const allowedHosts = compatibleConfig.allowedHosts.filter(Boolean);
+    compatibleConfig.allowedHosts = allowedHosts.length ? allowedHosts : "auto";
+  }
+
   compatibleConfig.server =
     typeof https === "object"
       ? { type: "https", options: https }
