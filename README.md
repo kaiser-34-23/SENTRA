@@ -1,5 +1,7 @@
 # SENTRA
 
+[![Backend tests](https://github.com/kaiser-34-23/SENTRA/actions/workflows/backend-tests.yml/badge.svg)](https://github.com/kaiser-34-23/SENTRA/actions/workflows/backend-tests.yml)
+
 SENTRA is an authorized security assessment workspace built around one question: **show me the attack, not an alert list.** It turns observed HTTP controls into evidence-backed findings, correlates them into attack paths, and shows which fixes break those paths.
 
 Read-only checks are the default. Bounded active canaries are available only for explicitly allowlisted, disposable staging targets.
